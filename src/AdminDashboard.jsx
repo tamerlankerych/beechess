@@ -471,9 +471,11 @@ const UsersTab = ({ onObserveRoom }) => {
    Вкладка 2: Абонементы (с пагинацией)
    ============================================================ */
 const SubscriptionsTab = () => {
-  const [students, setStudents] = useState([]);
+  const [allStudents, setAllStudents] = useState([]);
   const [subsByStudent, setSubsByStudent] = useState({});
-  const [totalStudents, setTotalStudents] = useState(0);
+  // Снимок балансов на момент загрузки — по нему идёт сортировка,
+  // чтобы строка не «убегала» из-под курсора после нажатия +1 / −1.
+  const [sortSnapshot, setSortSnapshot] = useState({});
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState('');
   const [searchDebounced, setSearchDebounced] = useState('');
@@ -493,51 +495,58 @@ const SubscriptionsTab = () => {
     return () => clearTimeout(t);
   }, [search]);
 
+  // Загружает все строки запроса порциями (у Supabase лимит 1000 строк за раз)
+  const fetchAllRows = async (buildQuery) => {
+    const CHUNK = 1000;
+    let all = [];
+    for (let from = 0; ; from += CHUNK) {
+      const { data, error } = await buildQuery().range(from, from + CHUNK - 1);
+      if (error) throw error;
+      all = all.concat(data || []);
+      if (!data || data.length < CHUNK) break;
+    }
+    return all;
+  };
+
   const fetchData = useCallback(async () => {
     setFetching(true);
     try {
-      let query = supabase
-        .from('profiles')
-        .select('id, email, name, role, created_at', { count: 'exact' })
-        .eq('role', 'student')
-        .order('created_at', { ascending: false });
-
       const q = searchDebounced.trim();
-      if (q) {
-        query = query.or(`email.ilike.%${q}%,name.ilike.%${q}%`);
-      }
 
-      const from = (page - 1) * PAGE_SIZE;
-      const to = from + PAGE_SIZE - 1;
+      const studentsData = await fetchAllRows(() => {
+        let query = supabase
+          .from('profiles')
+          .select('id, email, name, role, created_at')
+          .eq('role', 'student')
+          .order('created_at', { ascending: false });
+        if (q) {
+          query = query.or(`email.ilike.%${q}%,name.ilike.%${q}%`);
+        }
+        return query;
+      });
 
-      const { data: studentsData, error: sErr, count } = await query.range(from, to);
-      if (sErr) throw sErr;
-
-      setStudents(studentsData || []);
-      setTotalStudents(count || 0);
-
-      const ids = (studentsData || []).map((s) => s.id);
-      if (ids.length) {
-        const { data: subsData, error: subErr } = await supabase
+      const subsData = await fetchAllRows(() =>
+        supabase
           .from('subscriptions')
           .select('student_id, balance')
-          .in('student_id', ids);
-        if (subErr) throw subErr;
-        const map = {};
-        (subsData || []).forEach((s) => {
-          map[s.student_id] = s.balance;
-        });
-        setSubsByStudent(map);
-      } else {
-        setSubsByStudent({});
-      }
+          .order('student_id', { ascending: true })
+      );
+
+      const map = {};
+      subsData.forEach((s) => {
+        map[s.student_id] = s.balance;
+      });
+
+      setAllStudents(studentsData);
+      setSubsByStudent(map);
+      setSortSnapshot(map);
     } catch (err) {
       console.error('Ошибка загрузки абонементов:', err);
       setError(err.message);
     } finally {
       setFetching(false);
     }
-  }, [page, searchDebounced]);
+  }, [searchDebounced]);
 
   useEffect(() => {
     fetchData();
@@ -602,7 +611,20 @@ const SubscriptionsTab = () => {
     adjust(student.id, delta, reason);
   };
 
+  // От меньшего баланса к большему: долги → 0 → остальные.
+  // При равном балансе — по имени (или email).
+  const sortedStudents = useMemo(() => {
+    return [...allStudents].sort((x, y) => {
+      const bx = sortSnapshot[x.id] ?? 0;
+      const by = sortSnapshot[y.id] ?? 0;
+      if (bx !== by) return bx - by;
+      return (x.name || x.email || '').localeCompare(y.name || y.email || '', 'ru');
+    });
+  }, [allStudents, sortSnapshot]);
+
+  const totalStudents = sortedStudents.length;
   const totalPages = Math.max(1, Math.ceil(totalStudents / PAGE_SIZE));
+  const students = sortedStudents.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
 
   return (
     <div className="space-y-6">
@@ -611,7 +633,7 @@ const SubscriptionsTab = () => {
           <div>
             <h3 className="text-lg font-bold text-gray-900">💳 Абонементы учеников</h3>
             <p className="text-xs text-gray-400 mt-1">
-              Баланс — количество оставшихся занятий. Может быть отрицательным (в долг).
+              Баланс — количество оставшихся занятий. Может быть отрицательным (в долг). Список отсортирован по возрастанию баланса; порядок обновляется при нажатии «Обновить».
             </p>
           </div>
           <button
