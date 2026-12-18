@@ -476,6 +476,8 @@ const SubscriptionsTab = () => {
   // Снимок балансов на момент загрузки — по нему идёт сортировка,
   // чтобы строка не «убегала» из-под курсора после нажатия +1 / −1.
   const [sortSnapshot, setSortSnapshot] = useState({});
+  // Тренеры каждого ученика: { studentId: ['Имя основного', 'Имя другого'] }
+  const [teachersByStudent, setTeachersByStudent] = useState({});
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState('');
   const [searchDebounced, setSearchDebounced] = useState('');
@@ -516,7 +518,7 @@ const SubscriptionsTab = () => {
       const studentsData = await fetchAllRows(() => {
         let query = supabase
           .from('profiles')
-          .select('id, email, name, role, created_at')
+          .select('id, email, name, role, created_at, owner_teacher_id')
           .eq('role', 'student')
           .order('created_at', { ascending: false });
         if (q) {
@@ -537,9 +539,77 @@ const SubscriptionsTab = () => {
         map[s.student_id] = s.balance;
       });
 
+      // --- Тренеры учеников ---
+      // Если что-то из этого не удалось загрузить (например, нет прав),
+      // просто пропускаем: основной список от этого не ломается.
+      const safeFetchAll = async (buildQuery) => {
+        try {
+          return await fetchAllRows(buildQuery);
+        } catch (e) {
+          console.warn('Не удалось загрузить данные о тренерах:', e);
+          return [];
+        }
+      };
+
+      const [staffRows, groupRows, memberRows, lessonRows] = await Promise.all([
+        safeFetchAll(() =>
+          supabase
+            .from('profiles')
+            .select('id, name, email')
+            .in('role', ['teacher', 'admin', 'crm_admin'])
+            .order('id', { ascending: true })
+        ),
+        safeFetchAll(() =>
+          supabase.from('groups').select('id, teacher_id').order('id', { ascending: true })
+        ),
+        safeFetchAll(() =>
+          supabase
+            .from('group_members')
+            .select('group_id, student_id')
+            .order('group_id', { ascending: true })
+            .order('student_id', { ascending: true })
+        ),
+        safeFetchAll(() =>
+          supabase
+            .from('crm_lessons')
+            .select('id, teacher_id, student_ids')
+            .order('id', { ascending: true })
+        ),
+      ]);
+
+      const staffName = {};
+      staffRows.forEach((t) => {
+        staffName[t.id] = t.name || t.email || 'Без имени';
+      });
+      const groupTeacher = {};
+      groupRows.forEach((g) => {
+        groupTeacher[g.id] = g.teacher_id;
+      });
+
+      // Для каждого ученика собираем набор id тренеров (основной — первым)
+      const teacherIdsByStudent = {};
+      const addTeacher = (studentId, teacherId) => {
+        if (!studentId || !teacherId) return;
+        if (!teacherIdsByStudent[studentId]) teacherIdsByStudent[studentId] = new Set();
+        teacherIdsByStudent[studentId].add(teacherId);
+      };
+
+      studentsData.forEach((st) => addTeacher(st.id, st.owner_teacher_id));
+      memberRows.forEach((m) => addTeacher(m.student_id, groupTeacher[m.group_id]));
+      lessonRows.forEach((l) =>
+        (l.student_ids || []).forEach((sid) => addTeacher(sid, l.teacher_id))
+      );
+
+      const teachersMap = {};
+      studentsData.forEach((st) => {
+        const ids = [...(teacherIdsByStudent[st.id] || [])];
+        teachersMap[st.id] = ids.map((tid) => staffName[tid]).filter(Boolean);
+      });
+
       setAllStudents(studentsData);
       setSubsByStudent(map);
       setSortSnapshot(map);
+      setTeachersByStudent(teachersMap);
     } catch (err) {
       console.error('Ошибка загрузки абонементов:', err);
       setError(err.message);
@@ -681,6 +751,15 @@ const SubscriptionsTab = () => {
                         <td className="py-3 px-3">
                           <div className="font-medium text-gray-900">{s.name || '—'}</div>
                           <div className="text-[11px] text-gray-400">{s.email}</div>
+                          <div className="text-[11px] mt-0.5">
+                            {teachersByStudent[s.id]?.length ? (
+                              <span className="text-purple-600 font-medium">
+                                🎓 {teachersByStudent[s.id].join(', ')}
+                              </span>
+                            ) : (
+                              <span className="text-gray-300">🎓 тренер не назначен</span>
+                            )}
+                          </div>
                         </td>
                         <td className="py-3 px-3 text-center">
                           <span
