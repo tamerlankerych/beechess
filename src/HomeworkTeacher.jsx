@@ -716,13 +716,16 @@ export const HomeworkTeacher = () => {
                     {WEEKDAYS[r.weekday - 1]} ·{' '}
                     {r.group_id
                       ? `группа «${groups.find((g) => g.id === r.group_id)?.name || '—'}»`
-                      : `${r.student_ids.length} уч.`}{' '}
+                      : `${r.student_ids.filter((id) => names[id]).length} уч.`}{' '}
                     · набор {r.n_mate1}+{r.n_mate2}+
                     {r.n_mate3} · уровень {r.level}: {LEVEL_NAMES[r.level - 1]}
                   </div>
                   {!r.group_id && (
                     <div className="text-[11px] text-gray-400 truncate">
-                      {r.student_ids.map((id) => names[id] || 'Ученик').join(', ')}
+                      {r.student_ids
+                        .filter((id) => names[id])
+                        .map((id) => names[id])
+                        .join(', ')}
                     </div>
                   )}
                 </div>
@@ -776,7 +779,9 @@ export const HomeworkTeacher = () => {
             {homeworks.map((h) => {
               const total = h.puzzle_ids.length;
               const open = expanded === h.id;
-              const finishedCount = h.student_ids.filter(
+              // Удалённые с платформы ученики (профиля уже нет) не показываем и не считаем
+              const hwStudentIds = h.student_ids.filter((sid) => names[sid]);
+              const finishedCount = hwStudentIds.filter(
                 (sid) => (summary[`${h.id}:${sid}`]?.solved || 0) >= total
               ).length;
               return (
@@ -793,7 +798,7 @@ export const HomeworkTeacher = () => {
                     </div>
                     <div className="flex items-center gap-3 shrink-0">
                       <span className="text-xs font-bold text-gray-600">
-                        Сдали: {finishedCount} из {h.student_ids.length}
+                        Сдали: {finishedCount} из {hwStudentIds.length}
                       </span>
                       <button
                         onClick={(e) => {
@@ -810,7 +815,7 @@ export const HomeworkTeacher = () => {
 
                   {open && (
                     <div className="border-t border-gray-100 bg-slate-50/60 px-4 py-3 space-y-1.5">
-                      {h.student_ids.map((sid) => {
+                      {hwStudentIds.map((sid) => {
                         const s = summary[`${h.id}:${sid}`] || { solved: 0, mistakes: 0, hints: 0 };
                         const done = s.solved >= total;
                         return (
