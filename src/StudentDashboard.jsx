@@ -58,6 +58,23 @@ export const StudentDashboard = ({ onOpenLesson }) => {
     fetchHomework();
   }, [fetchHomework]);
 
+  // Подтягиваем новые задания без перезагрузки страницы: раз в минуту
+  // и каждый раз, когда ученик возвращается на вкладку / в приложение.
+  useEffect(() => {
+    if (!userId) return undefined;
+    const refresh = () => {
+      if (document.visibilityState === 'visible') fetchHomework();
+    };
+    const interval = setInterval(refresh, 60000);
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('focus', refresh);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [userId, fetchHomework]);
+
   useEffect(() => {
     const interval = setInterval(() => setNow(new Date()), 30000);
     return () => clearInterval(interval);

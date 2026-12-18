@@ -1,5 +1,5 @@
 // src/HomeworkTeacher.jsx
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { supabase } from './supabaseClient';
 import { fetchMyStudentIds } from './studentScope';
 
@@ -57,6 +57,73 @@ const pickPuzzleIds = async (kind, level, n) => {
   return shuffle((data || []).map((r) => r.id)).slice(0, n);
 };
 
+// Профили порциями (длинный список id в одном запросе может не поместиться в URL)
+const fetchProfiles = async (ids) => {
+  if (!ids.length) return [];
+  const CHUNK = 100;
+  const parts = [];
+  for (let i = 0; i < ids.length; i += CHUNK) parts.push(ids.slice(i, i + CHUNK));
+  const res = await Promise.all(
+    parts.map((part) =>
+      supabase.from('profiles').select('id, name, email, created_at').in('id', part)
+    )
+  );
+  const rows = [];
+  res.forEach((r) => {
+    if (r.error) throw r.error;
+    rows.push(...(r.data || []));
+  });
+  return rows;
+};
+
+// Supabase отдаёт максимум 1000 строк за запрос. Результатов может быть больше
+// (учеников × задач × заданий), поэтому режем запросы на порции так, чтобы
+// в каждой заведомо было меньше 1000 строк, и грузим их параллельно.
+const fetchHomeworkResults = async (hwList) => {
+  const LIMIT = 900;
+  const batches = [];
+  let cur = { hwIds: [], rows: 0 };
+  const flush = () => {
+    if (cur.hwIds.length) batches.push({ hwIds: cur.hwIds, studentIds: null });
+    cur = { hwIds: [], rows: 0 };
+  };
+
+  hwList.forEach((h) => {
+    const perStudent = Math.max(1, (h.puzzle_ids || []).length);
+    const sids = h.student_ids || [];
+    const est = perStudent * sids.length;
+    if (est > LIMIT) {
+      flush();
+      const step = Math.max(1, Math.floor(LIMIT / perStudent));
+      for (let i = 0; i < sids.length; i += step) {
+        batches.push({ hwIds: [h.id], studentIds: sids.slice(i, i + step) });
+      }
+      return;
+    }
+    if (cur.rows + est > LIMIT) flush();
+    cur.hwIds.push(h.id);
+    cur.rows += est;
+  });
+  flush();
+
+  const res = await Promise.all(
+    batches.map((b) => {
+      let q = supabase.from('homework_results').select('*').in('homework_id', b.hwIds);
+      if (b.studentIds) q = q.in('student_id', b.studentIds);
+      return q;
+    })
+  );
+  const rows = [];
+  res.forEach((r) => {
+    if (r.error) throw r.error;
+    if ((r.data || []).length >= 1000) {
+      console.warn('homework_results: достигнут лимит 1000 строк, часть результатов может не показаться');
+    }
+    rows.push(...(r.data || []));
+  });
+  return rows;
+};
+
 const formatDate = (iso) =>
   iso ? new Date(iso).toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' }) : '—';
 
@@ -71,6 +138,8 @@ export const HomeworkTeacher = () => {
   const [expanded, setExpanded] = useState(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const loadSeq = useRef(0);
   const [notice, setNotice] = useState(null);
 
   const [selected, setSelected] = useState([]);
@@ -90,106 +159,125 @@ export const HomeworkTeacher = () => {
     supabase.auth.getUser().then(({ data }) => setUserId(data?.user?.id || null));
   }, []);
 
-  const load = useCallback(async () => {
-    if (!userId) return;
-    setLoading(true);
-    try {
-      const myStudentIds = await fetchMyStudentIds(userId);
-
-      const { data: studentRows } = myStudentIds.length
-        ? await supabase
-            .from('profiles')
-            .select('id, name, email')
-            .in('id', myStudentIds)
+  // opts.manual — нажата кнопка «Обновить»; opts.silent — тихое фоновое обновление
+  const load = useCallback(
+    async (opts = {}) => {
+      if (!userId) return;
+      const { manual = false, silent = false } = opts;
+      const myReq = ++loadSeq.current;
+      if (manual) setRefreshing(true);
+      try {
+        // Шаг 1: всё, что не зависит друг от друга, грузим параллельно
+        const [myStudentIds, groupsRes, hwRes, rulesRes] = await Promise.all([
+          fetchMyStudentIds(userId),
+          supabase
+            .from('groups')
+            .select('id, name')
+            .eq('teacher_id', userId)
+            .order('created_at', { ascending: false }),
+          supabase
+            .from('homework')
+            .select('*')
+            .eq('teacher_id', userId)
             .order('created_at', { ascending: false })
-        : { data: [] };
-      const studentList = studentRows || [];
-      const studentIds = studentList.map((p) => p.id);
+            .limit(30),
+          supabase
+            .from('homework_auto_rules')
+            .select('*')
+            .eq('teacher_id', userId)
+            .order('created_at', { ascending: true }),
+        ]);
+        if (hwRes.error) throw hwRes.error;
+        if (groupsRes.error) console.warn('Не удалось загрузить группы:', groupsRes.error);
+        if (rulesRes.error) console.warn('Не удалось загрузить правила:', rulesRes.error);
 
-      const { data: groupRows } = await supabase
-        .from('groups')
-        .select('id, name')
-        .eq('teacher_id', userId)
-        .order('created_at', { ascending: false });
-      let memberRows = [];
-      if ((groupRows || []).length) {
-        const { data: m } = await supabase
-          .from('group_members')
-          .select('group_id, student_id')
-          .in('group_id', groupRows.map((g) => g.id));
-        memberRows = m || [];
-      }
-      setGroups(
-        (groupRows || []).map((g) => ({
-          ...g,
-          memberIds: memberRows.filter((m) => m.group_id === g.id).map((m) => m.student_id),
-        }))
-      );
+        const groupRows = groupsRes.data || [];
+        const hwList = hwRes.data || [];
+        const ruleList = rulesRes.data || [];
 
-      const { data: hw, error: hwError } = await supabase
-        .from('homework')
-        .select('*')
-        .eq('teacher_id', userId)
-        .order('created_at', { ascending: false })
-        .limit(30);
-      if (hwError) throw hwError;
-      const hwList = hw || [];
+        const allIds = [
+          ...new Set([
+            ...myStudentIds,
+            ...hwList.flatMap((h) => h.student_ids || []),
+            ...ruleList.flatMap((r) => r.student_ids || []),
+          ]),
+        ];
 
-      const { data: ruleRows } = await supabase
-        .from('homework_auto_rules')
-        .select('*')
-        .eq('teacher_id', userId)
-        .order('created_at', { ascending: true });
-      const ruleList = ruleRows || [];
-      setRules(ruleList);
+        // Шаг 2: профили, состав групп и результаты — тоже параллельно
+        const [profileRows, memberRows, resultRows] = await Promise.all([
+          fetchProfiles(allIds),
+          (async () => {
+            if (!groupRows.length) return [];
+            const { data, error } = await supabase
+              .from('group_members')
+              .select('group_id, student_id')
+              .in(
+                'group_id',
+                groupRows.map((g) => g.id)
+              );
+            if (error) {
+              console.warn('Не удалось загрузить состав групп:', error);
+              return [];
+            }
+            return data || [];
+          })(),
+          fetchHomeworkResults(hwList),
+        ]);
 
-      const knownNames = {};
-      studentList.forEach((p) => {
-        knownNames[p.id] = p.name || p.email || 'Ученик';
-      });
+        // Если пока мы грузили, запустилась более свежая загрузка — эту выбрасываем
+        if (myReq !== loadSeq.current) return;
 
-      const allIds = [
-        ...new Set([
-          ...studentIds,
-          ...hwList.flatMap((h) => h.student_ids || []),
-          ...ruleList.flatMap((r) => r.student_ids || []),
-        ]),
-      ];
-      const missing = allIds.filter((id) => !knownNames[id]);
-      if (missing.length) {
-        const { data: profiles } = await supabase
-          .from('profiles')
-          .select('id, name, email')
-          .in('id', missing);
-        (profiles || []).forEach((p) => {
+        const profileById = {};
+        const knownNames = {};
+        profileRows.forEach((p) => {
+          profileById[p.id] = p;
           knownNames[p.id] = p.name || p.email || 'Ученик';
         });
-      }
-      setNames(knownNames);
 
-      setStudents(studentIds);
-      setHomeworks(hwList);
+        const studentIds = myStudentIds
+          .filter((id) => profileById[id])
+          .sort((x, y) =>
+            (profileById[y].created_at || '').localeCompare(profileById[x].created_at || '')
+          );
 
-      if (hwList.length) {
-        const { data: rs } = await supabase
-          .from('homework_results')
-          .select('*')
-          .in('homework_id', hwList.map((h) => h.id));
-        setResults(rs || []);
-      } else {
-        setResults([]);
+        setGroups(
+          groupRows.map((g) => ({
+            ...g,
+            memberIds: memberRows.filter((m) => m.group_id === g.id).map((m) => m.student_id),
+          }))
+        );
+        setRules(ruleList);
+        setNames(knownNames);
+        setStudents(studentIds);
+        setHomeworks(hwList);
+        setResults(resultRows);
+      } catch (e) {
+        console.error('Ошибка загрузки домашних заданий:', e);
+        if (myReq === loadSeq.current && !silent) {
+          setNotice({ type: 'err', text: 'Не удалось загрузить данные. Выполнены ли SQL-скрипты?' });
+        }
+      } finally {
+        if (myReq === loadSeq.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
-    } catch (e) {
-      console.error('Ошибка загрузки домашних заданий:', e);
-      setNotice({ type: 'err', text: 'Не удалось загрузить данные. Выполнены ли SQL-скрипты?' });
-    } finally {
-      setLoading(false);
-    }
-  }, [userId]);
+    },
+    [userId]
+  );
 
   useEffect(() => {
     load();
   }, [load]);
+
+  // Фоновое обновление раз в минуту, чтобы видеть прогресс учеников без кнопки «Обновить»
+  useEffect(() => {
+    if (!userId) return undefined;
+    const t = setInterval(() => {
+      if (document.visibilityState === 'visible') load({ silent: true });
+    }, 60000);
+    return () => clearInterval(t);
+  }, [userId, load]);
 
   const toggleStudent = (id) =>
     setSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -327,7 +415,10 @@ export const HomeworkTeacher = () => {
       setNotice(
         data
           ? { type: 'ok', text: 'Задание выдано.' }
-          : { type: 'err', text: 'В банке не нашлось подходящих задач. Загрузите больше задач.' }
+          : {
+              type: 'err',
+              text: 'Не удалось выдать: в группе нет учеников или в банке не нашлось подходящих задач.',
+            }
       );
       await load();
     } catch (e) {
@@ -365,6 +456,8 @@ export const HomeworkTeacher = () => {
                 return (
                   <button
                     key={g.id}
+                    disabled={g.memberIds.length === 0}
+                    title={g.memberIds.length === 0 ? 'В группе пока нет учеников' : undefined}
                     onClick={() =>
                       setSelected((prev) =>
                         all
@@ -372,7 +465,7 @@ export const HomeworkTeacher = () => {
                           : [...new Set([...prev, ...g.memberIds])]
                       )
                     }
-                    className={`px-3 py-1.5 rounded-full text-xs font-bold border cursor-pointer transition ${
+                    className={`px-3 py-1.5 rounded-full text-xs font-bold border cursor-pointer transition disabled:opacity-40 disabled:cursor-not-allowed ${
                       all
                         ? 'bg-emerald-600 text-white border-emerald-600'
                         : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
@@ -513,7 +606,8 @@ export const HomeworkTeacher = () => {
             Выберите группу (или отметьте учеников выше) и настройте набор. В выбранный день недели в 09:00 система сама выдаст
             группе новое задание. Сложность подстраивается: если группа сдала от 80% задач и делает в среднем не
             больше одной ошибки на задачу — уровень растёт; если сдано меньше половины или ошибок больше трёх на
-            задачу — снижается. Уже выданные задачи не повторяются.
+            задачу — снижается. Уже выданные задачи не повторяются. Если в группу добавить нового ученика, он
+            сразу попадёт в текущее (ещё не просроченное) задание этой группы.
           </p>
         </div>
 
@@ -635,8 +729,9 @@ export const HomeworkTeacher = () => {
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     onClick={() => issueRuleNow(r.id)}
-                    disabled={busy}
-                    className="px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-100 disabled:opacity-40 text-xs font-bold cursor-pointer"
+                    disabled={busy || !r.active}
+                    title={r.active ? 'Выдать задание по этому правилу прямо сейчас' : 'Правило на паузе — сначала включите его'}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-100 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-bold cursor-pointer"
                   >
                     Выдать сейчас
                   </button>
@@ -664,10 +759,11 @@ export const HomeworkTeacher = () => {
         <div className="flex items-center justify-between">
           <h3 className="text-base font-black text-gray-900">Выданные задания</h3>
           <button
-            onClick={load}
-            className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-bold cursor-pointer"
+            onClick={() => load({ manual: true })}
+            disabled={refreshing}
+            className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-xs font-bold cursor-pointer"
           >
-            ↻ Обновить
+            {refreshing ? 'Обновляем…' : '↻ Обновить'}
           </button>
         </div>
 
