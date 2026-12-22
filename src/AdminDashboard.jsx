@@ -1383,7 +1383,9 @@ const FinanceTab = () => {
           const minutes = ids.length === 1 ? 30 : 45;
           let sum = 0;
           for (let i = 1; i <= Math.max(...lefts); i++) {
-            sum += payout(minutes, lefts.filter((left) => left >= i).length);
+            const count = lefts.filter((left) => left >= i).length;
+            // Пришёл один из группы: урок 30 минут
+            sum += payout(count === 1 ? 30 : minutes, count);
           }
           rows.push({
             id: g.id,
