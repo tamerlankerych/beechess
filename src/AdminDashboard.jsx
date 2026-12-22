@@ -46,6 +46,18 @@ export const AdminDashboard = ({ userRole, onObserveRoom }) => {
         )}
         {isSuper && (
           <button
+            onClick={() => setActiveTab('finance')}
+            className={`px-4 py-2 rounded-xl text-sm font-semibold transition cursor-pointer ${
+              activeTab === 'finance'
+                ? 'bg-teal-600 text-white shadow-sm'
+                : 'text-gray-600 hover:bg-gray-50'
+            }`}
+          >
+            📊 Финансы
+          </button>
+        )}
+        {isSuper && (
+          <button
             onClick={() => setActiveTab('admins')}
             className={`px-4 py-2 rounded-xl text-sm font-semibold transition cursor-pointer ${
               activeTab === 'admins'
@@ -61,6 +73,7 @@ export const AdminDashboard = ({ userRole, onObserveRoom }) => {
       {isSuper && activeTab === 'users' && <UsersTab onObserveRoom={onObserveRoom} />}
       {activeTab === 'subscriptions' && <SubscriptionsTab />}
       {isSuper && activeTab === 'salary' && <SalaryTab />}
+      {isSuper && activeTab === 'finance' && <FinanceTab />}
       {isSuper && activeTab === 'admins' && <AdminsTab />}
     </div>
   );
@@ -1268,6 +1281,212 @@ const SalaryTab = () => {
     </div>
   );
 };
+/* ============================================================
+   Вкладка: Финансы (сколько можно забрать себе)
+   ============================================================ */
+// Владельцы: их уроки не попадают в долг по зарплате
+const OWNER_EMAILS = ['magnuscarlsen@gmail.com'];
+
+// Supabase отдаёт не больше 1000 строк за раз, поэтому читаем порциями
+const loadAll = async (buildQuery) => {
+  let all = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await buildQuery().range(from, from + 999);
+    if (error) throw error;
+    all = all.concat(data || []);
+    if (!data || data.length < 1000) return all;
+  }
+};
+
+// Ставки как в функции calculate_lesson_payout в базе
+const payout = (minutes, count) => {
+  if (minutes <= 30) return 2000;
+  if (count <= 2) return 3000;
+  if (count === 3) return 3500;
+  return 4000 + (count - 4) * 300;
+};
+
+const money = (n) => `${Math.round(n).toLocaleString('ru-RU')} ₸`;
+
+const FinanceTab = () => {
+  const [unpaidFrom, setUnpaidFrom] = useState(() => {
+    const now = new Date();
+    // 1-го числа по умолчанию считаем долг за прошлый месяц
+    const month = now.getDate() === 1 ? now.getMonth() - 1 : now.getMonth();
+    const d = new Date(now.getFullYear(), month, 1);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
+  });
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(null);
+  const [reload, setReload] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      setData(null);
+      setError(null);
+      try {
+        const fromIso = new Date(unpaidFrom + 'T00:00:00').toISOString();
+        const [allSubs, earnings, profiles, members, indLessons, groups] = await Promise.all([
+          loadAll(() =>
+            supabase.from('subscriptions').select('student_id, balance').order('student_id')
+          ),
+          loadAll(() =>
+            supabase
+              .from('teacher_earnings')
+              .select('id, amount, teacher_id')
+              .gte('lesson_date', fromIso)
+              .order('id')
+          ),
+          loadAll(() => supabase.from('profiles').select('id, email, name, owner_teacher_id').order('id')),
+          loadAll(() =>
+            supabase.from('group_members').select('group_id, student_id').order('group_id').order('student_id')
+          ),
+          loadAll(() =>
+            supabase
+              .from('crm_lessons')
+              .select('id, student_ids, starts_at, ends_at, teacher_id')
+              .is('group_id', null)
+              .eq('is_group', false)
+              .order('starts_at')
+              .order('id')
+          ),
+          loadAll(() => supabase.from('groups').select('id, name, teacher_id').order('id')),
+        ]);
+        if (cancelled) return;
+        // Тестовые аккаунты (то же правило, что и в complete_lesson) не считаем
+        const testIds = new Set(
+          profiles.filter((p) => /^test[0-9]*@/i.test(p.email || '')).map((p) => p.id)
+        );
+        const subs = allSubs.filter((s) => !testIds.has(s.student_id));
+        const profileById = Object.fromEntries(profiles.map((p) => [p.id, p]));
+        const ownerIds = new Set(
+          profiles.filter((p) => OWNER_EMAILS.includes((p.email || '').toLowerCase())).map((p) => p.id)
+        );
+        const nameOf = (id) => profileById[id]?.name || profileById[id]?.email || 'Ученик';
+        const balance = Object.fromEntries(
+          subs.map((x) => [x.student_id, Math.max(0, x.balance || 0)])
+        );
+        const rows = [];
+
+        // Группы: идём по занятиям и смотрим, у скольких ещё есть остаток
+        const counted = new Set();
+        groups.forEach((g) => {
+          const ids = members.filter((m) => m.group_id === g.id).map((m) => m.student_id);
+          const lefts = [];
+          ids.forEach((id) => {
+            if (counted.has(id)) return;
+            counted.add(id);
+            if (balance[id] && !ownerIds.has(g.teacher_id)) lefts.push(balance[id]);
+          });
+          if (!lefts.length) return;
+          const minutes = ids.length === 1 ? 30 : 45;
+          let sum = 0;
+          for (let i = 1; i <= Math.max(...lefts); i++) {
+            sum += payout(minutes, lefts.filter((left) => left >= i).length);
+          }
+          rows.push({
+            id: g.id,
+            name: `👥 ${g.name}`,
+            left: lefts.sort((x, y) => y - x).join(', '),
+            sum,
+          });
+        });
+
+        // Индивидуальные: остаток × ставка (длительность по последнему уроку)
+        const last = {};
+        indLessons.forEach((l) => {
+          const minutes = Math.round((new Date(l.ends_at) - new Date(l.starts_at)) / 60000);
+          (l.student_ids || []).forEach((id) => (last[id] = { minutes, teacher: l.teacher_id }));
+        });
+        Object.keys(balance).forEach((id) => {
+          if (counted.has(id) || !balance[id]) return;
+          const teacher = last[id]?.teacher || profileById[id]?.owner_teacher_id;
+          if (ownerIds.has(teacher)) return;
+          rows.push({
+            id,
+            name: `👤 ${nameOf(id)}`,
+            left: balance[id],
+            sum: balance[id] * payout(last[id]?.minutes || 45, 1),
+          });
+        });
+
+        setData({
+          rows,
+          future: rows.reduce((total, r) => total + r.sum, 0),
+          salary: earnings
+            .filter((e) => !ownerIds.has(e.teacher_id))
+            .reduce((total, e) => total + (e.amount || 0), 0),
+        });
+      } catch (err) {
+        if (!cancelled) setError(err.message);
+      }
+    };
+    if (unpaidFrom) load();
+    return () => {
+      cancelled = true;
+    };
+  }, [unpaidFrom, reload]);
+
+  return (
+    <div className="bg-white rounded-2xl border border-gray-200 shadow-sm p-6 space-y-4">
+      <div className="flex items-center justify-between gap-3">
+        <h3 className="text-lg font-bold text-gray-900">📊 Сколько отложить тренерам</h3>
+        <button
+          onClick={() => setReload((n) => n + 1)}
+          className="text-xs px-3 py-1.5 bg-teal-50 text-teal-800 hover:bg-teal-100 rounded-lg font-bold cursor-pointer"
+        >
+          Обновить
+        </button>
+      </div>
+
+      <label className="block text-xs font-bold text-gray-700">
+        Зарплата не выплачена за уроки начиная с
+        <input
+          type="date"
+          value={unpaidFrom}
+          onChange={(e) => setUnpaidFrom(e.target.value)}
+          className="mt-1 block px-3 py-2 border border-gray-200 rounded-lg text-sm font-normal"
+        />
+      </label>
+
+      {error && <div className="p-2 bg-red-50 text-red-600 text-xs rounded-lg">{error}</div>}
+
+      {!data ? (
+        !error && <div className="text-xs text-gray-400 py-4 text-center">Загрузка…</div>
+      ) : (
+        <div className="space-y-2 text-sm">
+          <div className="flex justify-between gap-3">
+            <span>За проведённые уроки (выплатить 1-го)</span>
+            <b>{money(data.salary)}</b>
+          </div>
+          <div className="flex justify-between gap-3">
+            <span>За оставшиеся занятия (отложить заранее)</span>
+            <b>{money(data.future)}</b>
+          </div>
+          <div className="flex justify-between gap-3 border-t border-gray-200 pt-3 text-base">
+            <span className="font-bold">Всего держать для тренеров</span>
+            <b className="text-emerald-700">{money(data.salary + data.future)}</b>
+          </div>
+          <details className="text-xs text-gray-600">
+            <summary className="cursor-pointer font-semibold">
+              Из чего складываются оставшиеся
+            </summary>
+            {data.rows.map((r) => (
+              <div key={r.id} className="flex justify-between gap-3 py-1">
+                <span>
+                  {r.name} (осталось: {r.left})
+                </span>
+                <span>{money(r.sum)}</span>
+              </div>
+            ))}
+          </details>
+        </div>
+      )}
+    </div>
+  );
+};
+
 /* ============================================================
    Вкладка 4: Админы (только для суперадмина)
    ============================================================ */
