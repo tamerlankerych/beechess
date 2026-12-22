@@ -1351,7 +1351,8 @@ const FinanceTab = () => {
               .order('starts_at')
               .order('id')
           ),
-          loadAll(() => supabase.from('groups').select('id, name, teacher_id').order('id')),
+          // Через функцию: прямое чтение groups отдаёт админу только его собственные группы
+          loadAll(() => supabase.rpc('finance_groups').order('id')),
         ]);
         if (cancelled) return;
         // Тестовые аккаунты (то же правило, что и в complete_lesson) не считаем
