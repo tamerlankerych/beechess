@@ -194,7 +194,8 @@ const UsersTab = ({ onObserveRoom }) => {
 
       const [{ data: profiles }, { data: groups }] = await Promise.all([
         supabase.from('profiles').select('id, name, email, role').in('id', allIds),
-        supabase.from('groups').select('id, name, teacher_id').in('id', rawIds),
+        // Прямое чтение groups не отдаёт админу чужие группы, поэтому через функцию
+        supabase.rpc('finance_groups').in('id', rawIds),
       ]);
 
       const profileById = Object.fromEntries((profiles || []).map((p) => [p.id, p]));
